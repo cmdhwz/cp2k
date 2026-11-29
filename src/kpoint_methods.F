@@ -2030,13 +2030,16 @@ CONTAINS
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'kpoint_density_transform_batched'
 
-      INTEGER :: a, b, first, handle, i, ic, igroup, ikp, image, ispin, j, last, nblock, njob, &
-         nlocal, nrow, nthreads, nvalue, orientation, owner, slot, stage_handle, thread
+      INTEGER, PARAMETER                                 :: value_bytes = 16*1024*1024, max_jobs = HUGE(0)/8
+      INTEGER :: a, b, first, handle, i, ic, igroup, ikp, image, ispin, j, last, max_pairs, max_values, nblock, &
+         njob, nlocal, npair, nrow, nthreads, nvalue, orientation, owner, pair, pair_first, pair_jobs, &
+         pair_last, pair_values, slot, stage_handle, thread
+      INTEGER                                            :: batch(3) ! image jobs, AO pairs, output entries per spin
       INTEGER(KIND=int_8)                                :: block_size
       INTEGER(KIND=int_8), ALLOCATABLE                   :: keys(:)
-      INTEGER, ALLOCATABLE                               :: available(:, :), counts(:), jobs(:, :), &
-                                                            local_jobs(:, :), order(:), &
-                                                            tiles(:, :, :, :, :)
+      INTEGER, ALLOCATABLE                               :: available(:, :, :), counts(:), job_end(:), jobs(:, :), &
+                                                            local_jobs(:, :), order(:), tiles(:, :, :, :, :), &
+                                                            value_end(:)
       INTEGER, DIMENSION(:), POINTER                     :: col_offset, col_size, row_offset, &
                                                             row_size
       LOGICAL                                            :: found, trans
@@ -2100,7 +2103,7 @@ CONTAINS
       END IF
       nthreads = 1
 !$    nthreads = MIN(omp_get_max_threads(), MAX(1, SIZE(source, 1)))
-      ALLOCATE (available(2, 0:UBOUND(groups, 1)), gemm_ctx(nthreads))
+      ALLOCATE (gemm_ctx(nthreads))
       DO thread = 1, nthreads
          gemm_ctx(thread) = local_gemm_ctxt_type()
          CALL gemm_ctx(thread)%create(LOCAL_GEMM_PU_HOST, timing=.FALSE.)
@@ -2115,48 +2118,77 @@ CONTAINS
                                            kpoint%index_to_cell(:, 1:SIZE(denmat, 2)), groups(slot)%xkp, nthreads)
       END DO
 
+      ! Limit the packed output across all spins and the MPI count for the presence flags.
+      max_values = value_bytes/(STORAGE_SIZE(0.0_dp)/8)/SIZE(source, 3)
+      max_pairs = INT(MIN(512_int_8, INT(HUGE(0), int_8)/(2_int_8*SIZE(groups, KIND=int_8))))
+      CPASSERT(max_pairs > 0)
       DO owner = 0, world%num_pe - 1
          first = 1
          DO WHILE (first <= counts(owner))
             IF (world%mepos == owner) THEN
-               last = first
-               DO WHILE (last < counts(owner))
-                  IF (ANY(local_jobs(1:2, last + 1) /= local_jobs(1:2, first))) EXIT
-                  last = last + 1
+               batch = 0
+               last = first - 1
+               DO WHILE (last < counts(owner) .AND. batch(2) < max_pairs)
+                  pair_first = last + 1
+                  pair_last = last_job_for_pair(local_jobs, pair_first, counts(owner))
+                  pair_jobs = pair_last - pair_first + 1
+                  IF (pair_jobs > max_jobs) THEN
+                     CPABORT("K-to-R AO-pair metadata exceeds the integer MPI count range")
+                  END IF
+                  block_size = INT(row_size(local_jobs(1, pair_first)), int_8)* &
+                               INT(col_size(local_jobs(2, pair_first)), int_8)
+                  IF (block_size > INT(HUGE(nvalue), int_8)/INT(pair_jobs, int_8)) THEN
+                     CPABORT("K-to-R AO-pair output exceeds the integer MPI count range")
+                  END IF
+                  pair_values = INT(block_size*INT(pair_jobs, int_8))
+                  ! A single large pair keeps all its images in one contraction.
+                  IF (batch(2) > 0) THEN
+                     IF (pair_values > max_values - batch(3) .OR. pair_jobs > max_jobs - batch(1)) EXIT
+                  END IF
+                  batch = batch + [pair_jobs, 1, pair_values]
+                  last = pair_last
                END DO
-               njob = last - first + 1
             END IF
-            IF (world%num_pe > 1) CALL world%bcast(njob, owner)
-            CPASSERT(njob > 0)
-            IF (INT(njob, int_8) > INT(HUGE(njob), int_8)/8_int_8) THEN
-               CPABORT("K-to-R AO-pair metadata exceeds the integer MPI count range")
-            END IF
-            ALLOCATE (jobs(8, njob))
-            IF (world%mepos == owner) jobs(:, :) = local_jobs(:, first:first + njob - 1)
+            IF (world%num_pe > 1) CALL world%bcast(batch, owner)
+            njob = batch(1)
+            npair = batch(2)
+            nvalue = batch(3)
+            CPASSERT(npair > 0)
+            ALLOCATE (jobs(8, njob), job_end(0:npair), value_end(0:npair))
+            IF (world%mepos == owner) jobs(:, :) = local_jobs(:, first:last)
             IF (world%num_pe > 1) CALL world%bcast(jobs, owner)
-            block_size = INT(row_size(jobs(1, 1)), int_8)*INT(col_size(jobs(2, 1)), int_8)
-            IF (block_size > INT(HUGE(nvalue), int_8)/INT(njob, int_8)) THEN
-               CPABORT("K-to-R AO-pair output exceeds the integer MPI count range")
-            END IF
-            nvalue = INT(block_size*INT(njob, int_8))
             ALLOCATE (values(nvalue, SIZE(source, 3)), source=0.0_dp)
-            available(:, :) = 0
-            DO slot = 0, UBOUND(groups, 1)
-               IF (.NOT. ALLOCATED(groups(slot)%inverse)) CYCLE
-               DO orientation = 1, 2
-                  CALL kp_density_source_block(groups(slot), jobs(1:2, 1), plan%symmetric, &
-                                               orientation, a, b, trans)
-                  IF (a == 0) CYCLE
-                  CALL dbcsr_get_readonly_block_p(template, a, b, block, found=found)
-                  available(orientation, slot) = MERGE(1, 0, found)
+            ALLOCATE (available(2, 0:UBOUND(groups, 1), npair), source=0)
+            job_end(0) = 0
+            value_end(0) = 0
+            DO pair = 1, npair
+               pair_first = job_end(pair - 1) + 1
+               job_end(pair) = last_job_for_pair(jobs, pair_first, njob)
+               value_end(pair) = value_end(pair - 1) + &
+                                 (job_end(pair) - job_end(pair - 1))*row_size(jobs(1, pair_first))* &
+                                 col_size(jobs(2, pair_first))
+               DO slot = 0, UBOUND(groups, 1)
+                  IF (.NOT. ALLOCATED(groups(slot)%inverse)) CYCLE
+                  DO orientation = 1, 2
+                     CALL kp_density_source_block(groups(slot), jobs(1:2, pair_first), plan%symmetric, &
+                                                  orientation, a, b, trans)
+                     IF (a == 0) CYCLE
+                     CALL dbcsr_get_readonly_block_p(template, a, b, block, found=found)
+                     available(orientation, slot, pair) = MERGE(1, 0, found)
+                  END DO
                END DO
             END DO
+            CPASSERT(job_end(npair) == njob)
+            CPASSERT(value_end(npair) == nvalue)
             ! Source sparsity is distributed independently of the FM layout.
             IF (world%num_pe > 1) CALL world%sum(available)
             CALL timeset('kp_density_contract', stage_handle)
-            CALL kp_density_contract_tile(source, tiles, groups, jobs, available, plan%symmetric, &
-                                          row_size, col_size, row_offset, col_offset, values, &
-                                          sums, rotation_work, gemm_ctx)
+            DO pair = 1, npair
+               CALL kp_density_contract_tile(source, tiles, groups, jobs(:, job_end(pair - 1) + 1:job_end(pair)), &
+                                             available(:, :, pair), plan%symmetric, row_size, col_size, &
+                                             row_offset, col_offset, values(value_end(pair - 1) + 1:value_end(pair), :), &
+                                             sums, rotation_work, gemm_ctx)
+            END DO
             CALL timestop(stage_handle)
             DO ispin = 1, SIZE(source, 3)
                CALL timeset('kp_density_reduce', stage_handle)
@@ -2164,18 +2196,23 @@ CONTAINS
                CALL timestop(stage_handle)
                IF (world%mepos /= owner) CYCLE
                CALL timeset('kp_density_scatter', stage_handle)
-               DO j = 1, njob
-                  CALL dbcsr_get_block_p(denmat(ispin, jobs(3, j))%matrix, jobs(1, j), jobs(2, j), block, found=found)
-                  CPASSERT(found)
-                  nrow = SIZE(block, 1)
-                  DO i = 1, SIZE(block, 2)
-                     nblock = (j - 1)*INT(block_size) + (i - 1)*nrow + 1
-                     block(:, i) = values(nblock:nblock + nrow - 1, ispin)
+               DO pair = 1, npair
+                  nblock = value_end(pair - 1)
+                  DO j = job_end(pair - 1) + 1, job_end(pair)
+                     CALL dbcsr_get_block_p(denmat(ispin, jobs(3, j))%matrix, jobs(1, j), jobs(2, j), &
+                                            block, found=found)
+                     CPASSERT(found)
+                     nrow = SIZE(block, 1)
+                     DO i = 1, SIZE(block, 2)
+                        block(:, i) = values(nblock + 1:nblock + nrow, ispin)
+                        nblock = nblock + nrow
+                     END DO
                   END DO
+                  CPASSERT(nblock == value_end(pair))
                END DO
                CALL timestop(stage_handle)
             END DO
-            DEALLOCATE (jobs, values)
+            DEALLOCATE (available, job_end, jobs, value_end, values)
             first = first + njob
          END DO
       END DO
@@ -2183,6 +2220,26 @@ CONTAINS
          CALL gemm_ctx(thread)%destroy()
       END DO
       CALL timestop(handle)
+
+   CONTAINS
+
+! **************************************************************************************************
+!> \brief Find the end of the consecutive images of one AO pair.
+!> \param jobs owner-sorted job metadata
+!> \param first first job of the pair
+!> \param last last valid job in the buffer
+!> \return index of the last job of the pair
+! **************************************************************************************************
+      PURE FUNCTION last_job_for_pair(jobs, first, last) RESULT(pair_last)
+         INTEGER, INTENT(IN)                            :: jobs(:, :), first, last
+         INTEGER                                       :: pair_last
+
+         pair_last = first
+         DO WHILE (pair_last < last)
+            IF (ANY(jobs(1:2, pair_last + 1) /= jobs(1:2, first))) EXIT
+            pair_last = pair_last + 1
+         END DO
+      END FUNCTION last_job_for_pair
    END SUBROUTINE kpoint_density_transform_batched
 
 ! **************************************************************************************************
