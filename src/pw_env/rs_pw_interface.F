@@ -267,7 +267,7 @@ CONTAINS
 
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'density_rs2pw'
 
-      INTEGER                                            :: handle, igrid_level, interp_kind
+      INTEGER                                            :: first_grid, handle, igrid_level, interp_kind
       TYPE(gridlevel_info_type), POINTER                 :: gridlevel_info
       TYPE(pw_c1d_gs_type), ALLOCATABLE, DIMENSION(:)    :: mgrid_gspace
       TYPE(pw_pool_p_type), DIMENSION(:), POINTER        :: pw_pools
@@ -285,8 +285,6 @@ CONTAINS
 
       CALL pw_pools_create_pws(pw_pools, mgrid_rspace)
 
-      CALL pw_pools_create_pws(pw_pools, mgrid_gspace)
-
       IF (gridlevel_info%ngrid_levels == 1) THEN
          CALL transfer_rs2pw(rs_rho(1), rho)
          CALL pw_transfer(rho, rho_gspace)
@@ -302,8 +300,19 @@ CONTAINS
          ! we want both rho and rho_gspace, the latter for Hartree and co-workers.
          SELECT CASE (interp_kind)
          CASE (pw_interp)
-            CALL pw_zero(rho_gspace)
-            DO igrid_level = 1, gridlevel_info%ngrid_levels
+            first_grid = 1
+            IF (gridlevel_info%ngrid_levels > 0) THEN
+               IF (ASSOCIATED(mgrid_rspace(1)%pw_grid, rho_gspace%pw_grid)) THEN
+                  CALL pw_transfer(mgrid_rspace(1), rho_gspace)
+                  first_grid = 2
+               END IF
+            END IF
+            IF (first_grid == 1) CALL pw_zero(rho_gspace)
+            ALLOCATE (mgrid_gspace(SIZE(pw_pools)))
+            DO igrid_level = first_grid, gridlevel_info%ngrid_levels
+               CALL pw_pools(igrid_level)%pool%create_pw(mgrid_gspace(igrid_level))
+            END DO
+            DO igrid_level = first_grid, gridlevel_info%ngrid_levels
                CALL pw_transfer(mgrid_rspace(igrid_level), &
                                 mgrid_gspace(igrid_level))
                IF (pw_env%real_grid_interpolation) THEN
@@ -312,6 +321,10 @@ CONTAINS
                   CALL pw_axpy(mgrid_gspace(igrid_level), rho_gspace)
                END IF
             END DO
+            DO igrid_level = first_grid, gridlevel_info%ngrid_levels
+               CALL pw_pools(igrid_level)%pool%give_back_pw(mgrid_gspace(igrid_level))
+            END DO
+            DEALLOCATE (mgrid_gspace)
             CALL pw_transfer(rho_gspace, rho)
          CASE (spline3_pbc_interp)
             DO igrid_level = gridlevel_info%ngrid_levels, 2, -1
@@ -329,7 +342,6 @@ CONTAINS
       END IF
 
       ! *** give back the pw multi-grids
-      CALL pw_pools_give_back_pws(pw_pools, mgrid_gspace)
       CALL pw_pools_give_back_pws(pw_pools, mgrid_rspace)
       CALL timestop(handle)
 
@@ -359,6 +371,7 @@ CONTAINS
 
       INTEGER                                            :: auxbas_grid, handle, igrid_level, &
                                                             interp_kind
+      LOGICAL                                            :: direct_auxbas
       REAL(KIND=dp)                                      :: scale
       TYPE(gridlevel_info_type), POINTER                 :: gridlevel_info
       TYPE(pw_c1d_gs_type), ALLOCATABLE, DIMENSION(:)    :: mgrid_gspace
@@ -375,9 +388,12 @@ CONTAINS
 
       ! use either realspace or fft techniques to get the potential on the rs multigrids
       CALL section_vals_val_get(pw_env%interp_section, "KIND", i_val=interp_kind)
+      direct_auxbas = .FALSE.
       SELECT CASE (interp_kind)
       CASE (pw_interp)
          CALL pw_pools_create_pws(pw_pools, mgrid_gspace)
+         direct_auxbas = .NOT. mgrid_gspace(auxbas_grid)%pw_grid%spherical .AND. &
+                         ASSOCIATED(v_rspace%pw_grid, mgrid_rspace(auxbas_grid)%pw_grid)
          CALL pw_transfer(v_rspace, mgrid_gspace(auxbas_grid))
          DO igrid_level = 1, gridlevel_info%ngrid_levels
             IF (igrid_level /= auxbas_grid) THEN
@@ -390,7 +406,7 @@ CONTAINS
             ELSE
                IF (mgrid_gspace(auxbas_grid)%pw_grid%spherical) THEN
                   CALL pw_transfer(mgrid_gspace(auxbas_grid), mgrid_rspace(auxbas_grid))
-               ELSE ! fft forward + backward should be identical
+               ELSE IF (.NOT. direct_auxbas) THEN ! fft forward + backward should be identical
                   CALL pw_copy(v_rspace, mgrid_rspace(auxbas_grid))
                END IF
             END IF
@@ -421,8 +437,11 @@ CONTAINS
       END SELECT
 
       DO igrid_level = 1, gridlevel_info%ngrid_levels
-         CALL transfer_pw2rs(rs_v(igrid_level), &
-                             mgrid_rspace(igrid_level))
+         IF (direct_auxbas .AND. igrid_level == auxbas_grid) THEN
+            CALL transfer_pw2rs(rs_v(igrid_level), v_rspace)
+         ELSE
+            CALL transfer_pw2rs(rs_v(igrid_level), mgrid_rspace(igrid_level))
+         END IF
       END DO
       ! *** give back the pw multi-grids
       CALL pw_pools_give_back_pws(pw_pools, mgrid_rspace)

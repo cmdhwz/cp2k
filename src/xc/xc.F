@@ -63,6 +63,7 @@ MODULE xc
    USE xc_derivatives, ONLY: xc_functionals_eval, &
                              xc_functionals_get_needs
    USE xc_gauxc_functional, ONLY: xc_section_uses_gauxc
+   USE xc_input_constants, ONLY: xc_rho_no_smooth
 #if defined(__LIBXC)
    USE xc_libxc, ONLY: libxc_set_backend
 #endif
@@ -148,6 +149,7 @@ CONTAINS
 !> \param calc_potential if the basic components of the arguments
 !>        should be kept in rho set (a basic component is for example drho
 !>        when with lda a functional needs norm_drho)
+!> \param borrow_rho allow borrowing rho_r; it must outlive rho_set
 !> \author fawzi
 !> \note
 !>      if any of the functionals is gradient corrected the full gradient is
@@ -155,7 +157,7 @@ CONTAINS
 ! **************************************************************************************************
    SUBROUTINE xc_rho_set_and_dset_create(rho_set, deriv_set, deriv_order, &
                                          rho_r, rho_g, tau, xc_section, pw_pool, &
-                                         weights, calc_potential)
+                                         weights, calc_potential, borrow_rho)
 
       TYPE(xc_rho_set_type)                              :: rho_set
       TYPE(xc_derivative_set_type)                       :: deriv_set
@@ -166,6 +168,7 @@ CONTAINS
       TYPE(pw_pool_type), POINTER                        :: pw_pool
       TYPE(pw_r3d_rs_type), POINTER                      :: weights
       LOGICAL, INTENT(in)                                :: calc_potential
+      LOGICAL, INTENT(IN), OPTIONAL                      :: borrow_rho
 
       CHARACTER(len=*), PARAMETER :: routineN = 'xc_rho_set_and_dset_create'
 
@@ -204,7 +207,7 @@ CONTAINS
                              xc_functionals_get_needs(xc_fun_sections, lsd, calc_potential), &
                              section_get_ival(xc_section, "XC_GRID%XC_DERIV"), &
                              section_get_ival(xc_section, "XC_GRID%XC_SMOOTH_RHO"), &
-                             pw_pool)
+                             pw_pool, borrow_rho=borrow_rho)
 
       ! Calculate values of the functional on the grid
       CALL xc_functionals_eval(xc_fun_sections, &
@@ -537,7 +540,7 @@ CONTAINS
                                       deriv_order=1, rho_r=rho_r, rho_g=rho_g, tau=tau, &
                                       xc_section=xc_section, &
                                       pw_pool=pw_pool, weights=weights, &
-                                      calc_potential=.TRUE.)
+                                      calc_potential=.TRUE., borrow_rho=.TRUE.)
 
       CALL section_vals_val_get(xc_section, "XC_GRID%XC_DERIV", &
                                 i_val=xc_deriv_method_id)
@@ -724,10 +727,12 @@ CONTAINS
                             rho_cutoff=rho_cutoff*density_smooth_cut_range, &
                             rho_smooth_cutoff_range=density_smooth_cut_range)
 
-         v_drho_r = vxc_rho(ispin)
-         CALL pw_pool%create_pw(vxc_rho(ispin))
-         CALL xc_pw_smooth(v_drho_r, vxc_rho(ispin), xc_rho_smooth_id)
-         CALL pw_pool%give_back_pw(v_drho_r)
+         IF (xc_rho_smooth_id /= xc_rho_no_smooth) THEN
+            v_drho_r = vxc_rho(ispin)
+            CALL pw_pool%create_pw(vxc_rho(ispin))
+            CALL xc_pw_smooth(v_drho_r, vxc_rho(ispin), xc_rho_smooth_id)
+            CALL pw_pool%give_back_pw(v_drho_r)
+         END IF
       END DO
 
       CALL pw_pool%give_back_pw(vxc_g)

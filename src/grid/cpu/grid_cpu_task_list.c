@@ -124,6 +124,7 @@ void grid_cpu_create_task_list(
   task_list->layouts = malloc(size);
   cp_assert(task_list->layouts != NULL || size == 0);
   for (int level = 0; level < nlevels; level++) {
+    task_list->layouts[level].has_tasks = false;
     for (int i = 0; i < 3; i++) {
       task_list->layouts[level].npts_global[i] = npts_global[level][i];
       task_list->layouts[level].npts_local[i] = npts_local[level][i];
@@ -155,6 +156,7 @@ void grid_cpu_create_task_list(
   for (int itask = 0; itask < ntasks; itask++) {
     const int level = task_list->tasks[itask].level - 1;
     const int block_num = task_list->tasks[itask].block_num - 1;
+    task_list->layouts[level].has_tasks = true;
     if (itask == 0 || task_list->tasks[itask - 1].level - 1 != level ||
         task_list->tasks[itask - 1].block_num - 1 != block_num) {
       task_list->first_level_block_task[level * nblocks + block_num] = itask;
@@ -444,10 +446,19 @@ void grid_cpu_collocate_task_list(const grid_cpu_task_list *ptr,
   cp_assert(task_list->nlevels == nlevels);
 
   for (int level = 0; level < task_list->nlevels; level++) {
+    const grid_cpu_layout *layout = &task_list->layouts[level];
+    if (!layout->has_tasks) {
+      const size_t grid_size = (size_t)layout->npts_local[0] *
+                               layout->npts_local[1] * layout->npts_local[2] *
+                               sizeof(double);
+      if (grid_size != 0) {
+        memset(grids[level]->host_buffer, 0, grid_size);
+      }
+      continue;
+    }
     const int idx = level * task_list->nblocks;
     const int *first_block_task = &task_list->first_level_block_task[idx];
     const int *last_block_task = &task_list->last_level_block_task[idx];
-    const grid_cpu_layout *layout = &task_list->layouts[level];
     collocate_one_grid_level(
         task_list, first_block_task, last_block_task, func, layout->npts_global,
         layout->npts_local, layout->shift_local, layout->border_width,
@@ -527,6 +538,7 @@ static void integrate_one_grid_level(
     // Matrix pab and hab are re-used across tasks.
     double pab[imax(task_list->maxco * task_list->maxco, 1)];
     double hab[imax(task_list->maxco * task_list->maxco, 1)];
+    double thread_virial[3][3] = {{0}};
 
     // Parallelize over blocks to avoid concurred access to hab_blocks.
     const int nthreads = omp_get_num_threads();
@@ -535,6 +547,9 @@ static void integrate_one_grid_level(
     for (int block_num = 0; block_num < task_list->nblocks; block_num++) {
       const int first_task = first_block_task[block_num];
       const int last_task = last_block_task[block_num];
+      if (last_task < first_task) {
+        continue;
+      }
 
       // Accumulate forces per block as it corresponds to a pair of atoms.
       const int iatom = task_list->tasks[first_task].iatom - 1;
@@ -620,27 +635,40 @@ static void integrate_one_grid_level(
 
       } // end of task loop
 
-      // Merge thread-local forces and virial into shared ones.
-      // It does not seem worth the trouble to accumulate them thread-locally.
+      // Merge block forces and accumulate virial locally.
       const double scalef = (iatom == jatom) ? 1.0 : 2.0;
       if (forces != NULL) {
-#pragma omp critical(forces)
         for (int i = 0; i < 3; i++) {
-          forces[iatom][i] += scalef * my_forces[0][i];
-          forces[jatom][i] += scalef * my_forces[1][i];
+          if (iatom == jatom) {
+#pragma omp atomic update
+            forces[iatom][i] += my_forces[0][i] + my_forces[1][i];
+          } else {
+#pragma omp atomic update
+            forces[iatom][i] += scalef * my_forces[0][i];
+#pragma omp atomic update
+            forces[jatom][i] += scalef * my_forces[1][i];
+          }
         }
       }
       if (virial != NULL) {
-#pragma omp critical(virial)
         for (int i = 0; i < 3; i++) {
           for (int j = 0; j < 3; j++) {
-            virial[i][j] += scalef * my_virials[0][i][j];
-            virial[i][j] += scalef * my_virials[1][i][j];
+            thread_virial[i][j] += scalef * my_virials[0][i][j];
+            thread_virial[i][j] += scalef * my_virials[1][i][j];
           }
         }
       }
 
     } // end of block loop
+
+    if (virial != NULL) {
+      for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) {
+#pragma omp atomic update
+          virial[i][j] += thread_virial[i][j];
+        }
+      }
+    }
 
     // store final hab
     if (old_offset >= 0) {
@@ -683,6 +711,9 @@ void grid_cpu_integrate_task_list(
   }
 
   for (int level = 0; level < task_list->nlevels; level++) {
+    if (!task_list->layouts[level].has_tasks) {
+      continue;
+    }
     const int idx = level * task_list->nblocks;
     const int *first_block_task = &task_list->first_level_block_task[idx];
     const int *last_block_task = &task_list->last_level_block_task[idx];

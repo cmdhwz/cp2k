@@ -594,9 +594,10 @@ CONTAINS
 !> \param xc_deriv_method_id ...
 !> \param xc_rho_smooth_id ...
 !> \param pw_pool pool for the allocation of pw and array
+!> \param borrow_rho allow rho_set to borrow an unsmoothed input for its lifetime
 ! **************************************************************************************************
          SUBROUTINE xc_rho_set_update(rho_set, rho_r, rho_g, tau, needs, &
-                                      xc_deriv_method_id, xc_rho_smooth_id, pw_pool, spinflip)
+                                      xc_deriv_method_id, xc_rho_smooth_id, pw_pool, spinflip, borrow_rho)
             TYPE(xc_rho_set_type), INTENT(INOUT)               :: rho_set
             TYPE(pw_r3d_rs_type), DIMENSION(:), INTENT(IN)            :: rho_r
             TYPE(pw_c1d_gs_type), DIMENSION(:), POINTER               :: rho_g
@@ -605,12 +606,13 @@ CONTAINS
             INTEGER, INTENT(IN)                                :: xc_deriv_method_id, xc_rho_smooth_id
             TYPE(pw_pool_type), POINTER                        :: pw_pool
             LOGICAL, OPTIONAL                                  :: spinflip
+            LOGICAL, INTENT(IN), OPTIONAL                      :: borrow_rho
 
             REAL(KIND=dp), PARAMETER                           :: f13 = (1.0_dp/3.0_dp)
 
             INTEGER                                            :: i, idir, ispin, j, k, nspins
             LOGICAL                                            :: gradient_f, my_rho_g_local, &
-                                                                  needs_laplace, needs_rho_g, do_sf
+                                                                  needs_laplace, needs_rho_g, do_sf, borrow_input
             REAL(kind=dp)                                      :: rho_cutoff
             TYPE(pw_r3d_rs_type), DIMENSION(2)                      :: laplace_rho_r
             TYPE(pw_r3d_rs_type), DIMENSION(3, 2)                   :: drho_r
@@ -619,6 +621,14 @@ CONTAINS
 
             do_sf = .FALSE.
             IF (PRESENT(spinflip)) do_sf = spinflip
+            borrow_input = .FALSE.
+            IF (PRESENT(borrow_rho)) borrow_input = borrow_rho
+            borrow_input = borrow_input .AND. xc_rho_smooth_id == xc_rho_no_smooth .AND. .NOT. do_sf
+            IF (borrow_input) THEN
+               DO ispin = 1, SIZE(rho_r)
+                  IF (.NOT. ASSOCIATED(rho_r(ispin)%pw_grid, pw_pool%pw_grid)) borrow_input = .FALSE.
+               END DO
+            END IF
 
             IF (ANY(rho_set%local_bounds /= pw_pool%pw_grid%bounds_local)) THEN
                CPABORT("pw_pool cr3d have different size than expected")
@@ -675,7 +685,11 @@ CONTAINS
                CALL pw_pool%create_pw(tmp_g)
             END IF
             DO ispin = 1, nspins
-               CALL pw_pool%create_pw(my_rho_r(ispin))
+               IF (borrow_input) THEN
+                  my_rho_r(ispin) = rho_r(ispin)
+               ELSE
+                  CALL pw_pool%create_pw(my_rho_r(ispin))
+               END IF
                ! introduce a smoothing kernel on the density
                IF (xc_rho_smooth_id == xc_rho_no_smooth) THEN
                   IF (needs_rho_g) THEN
@@ -685,7 +699,7 @@ CONTAINS
                      END IF
                   END IF
 
-                  CALL pw_copy(rho_r(ispin), my_rho_r(ispin))
+                  IF (.NOT. borrow_input) CALL pw_copy(rho_r(ispin), my_rho_r(ispin))
                ELSE
                   CALL xc_pw_smooth(rho_r(ispin), my_rho_r(ispin), xc_rho_smooth_id)
                END IF
@@ -754,7 +768,7 @@ CONTAINS
                   IF (needs%rho) THEN
                      rho_set%rho => my_rho_r(1)%array
                      NULLIFY (my_rho_r(1)%array)
-                     rho_set%owns%rho = .TRUE.
+                     rho_set%owns%rho = .NOT. borrow_input
                      rho_set%has%rho = .TRUE.
                   END IF
                   IF (needs%norm_drho) THEN
@@ -896,7 +910,7 @@ CONTAINS
                   rho_set%rhob => my_rho_r(2)%array
                   NULLIFY (my_rho_r(2)%array)
 
-                  rho_set%owns%rho_spin = .TRUE.
+                  rho_set%owns%rho_spin = .NOT. borrow_input
                   rho_set%has%rho_spin = .TRUE.
                END IF
                IF (needs%norm_drho_spin) THEN
@@ -962,7 +976,7 @@ CONTAINS
                END DO
             END DO
             DO ispin = 1, nspins
-               CALL pw_pool%give_back_pw(my_rho_r(ispin))
+               IF (.NOT. borrow_input) CALL pw_pool%give_back_pw(my_rho_r(ispin))
             END DO
 
             ! tau part

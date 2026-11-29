@@ -491,7 +491,6 @@ CONTAINS
 
       INTEGER                                            :: handle, img, ispin, nimg, nspins
       LOGICAL                                            :: gapw, gapw_xc
-      REAL(KIND=dp)                                      :: dum
       REAL(KIND=dp), DIMENSION(:), POINTER               :: tot_rho_r, tot_rho_r_xc
       TYPE(atomic_kind_type), DIMENSION(:), POINTER      :: atomic_kind_set
       TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: rho_ao
@@ -629,7 +628,6 @@ CONTAINS
                CALL calculate_rho_elec(matrix_p_kp=rho_ao, &
                                        rho=tau_r(ispin), &
                                        rho_gspace=tau_g(ispin), &
-                                       total_rho=dum, & ! presumably not meaningful
                                        ks_env=ks_env, soft_valid=gapw, &
                                        compute_tau=.TRUE., &
                                        task_list_external=task_list_external, &

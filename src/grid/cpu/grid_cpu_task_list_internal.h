@@ -36,6 +36,7 @@ typedef struct {
  * \author Ole Schuett
  ******************************************************************************/
 typedef struct {
+  bool has_tasks;
   int npts_global[3];
   int npts_local[3];
   int shift_local[3];
