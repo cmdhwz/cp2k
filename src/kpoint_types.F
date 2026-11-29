@@ -246,8 +246,8 @@ MODULE kpoint_types
       ! pools
       TYPE(qs_matrix_pools_type), POINTER     :: mpools => Null()
       TYPE(qs_diis_buffer_type_kp), POINTER   :: scf_diis_buffer => Null()
-      ! Unmodified complex overlaps for the current SCF run, indexed by local k-point.
-      TYPE(cp_cfm_type), ALLOCATABLE, DIMENSION(:) :: scf_smat
+      ! Complex overlaps and their inverse upper Cholesky factors for the current SCF run.
+      TYPE(cp_cfm_type), ALLOCATABLE, DIMENSION(:) :: scf_smat, scf_smat_inv_u
       ! Selected AO indices, accepted density/potential, and a separate cached trial density.
       INTEGER, ALLOCATABLE :: lowdin_orbitals(:)
       REAL(dp), ALLOCATABLE :: lowdin_q(:, :), lowdin_v(:, :), lowdin_q_new(:, :)
@@ -420,6 +420,12 @@ CONTAINS
 
       INTEGER                                            :: ikp
 
+      IF (ALLOCATED(kpoint%scf_smat_inv_u)) THEN
+         DO ikp = 1, SIZE(kpoint%scf_smat_inv_u)
+            CALL cp_cfm_release(kpoint%scf_smat_inv_u(ikp))
+         END DO
+         DEALLOCATE (kpoint%scf_smat_inv_u)
+      END IF
       IF (ALLOCATED(kpoint%scf_smat)) THEN
          DO ikp = 1, SIZE(kpoint%scf_smat)
             CALL cp_cfm_release(kpoint%scf_smat(ikp))

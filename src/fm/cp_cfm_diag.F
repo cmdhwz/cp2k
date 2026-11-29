@@ -85,19 +85,21 @@ CONTAINS
 !> \param matrix ...
 !> \param eigenvectors ...
 !> \param eigenvalues ...
+!> \param neig number of lowest eigenpairs requested from ELPA (zero requests all)
 !> \par History
 !>      12.2024 Added DLA-Future support [Rocco Meli]
 !>      08.2026 Added ELPA support
 !> \author Joost VandeVondele
 ! **************************************************************************************************
-   SUBROUTINE cp_cfm_heevd(matrix, eigenvectors, eigenvalues)
+   SUBROUTINE cp_cfm_heevd(matrix, eigenvectors, eigenvalues, neig)
 
       TYPE(cp_cfm_type), INTENT(IN)                      :: matrix, eigenvectors
       REAL(KIND=dp), DIMENSION(:), INTENT(OUT)           :: eigenvalues
+      INTEGER, INTENT(IN), OPTIONAL                      :: neig
 
       CHARACTER(len=*), PARAMETER                        :: routineN = 'cp_cfm_heevd'
 
-      INTEGER                                            :: handle
+      INTEGER                                            :: handle, nelpa
 
       CALL timeset(routineN, handle)
 
@@ -118,7 +120,12 @@ CONTAINS
          IF (diag_type == FM_DIAG_TYPE_ELPA .AND. diag_lib_explicit .AND. &
              .NOT. is_elpa_c_broken() .AND. &
              matrix%matrix_struct%nrow_global >= elpa_neigvec_min) THEN
-            CALL cp_cfm_diag_elpa(matrix, eigenvectors, eigenvalues)
+            nelpa = SIZE(eigenvalues)
+            IF (PRESENT(neig)) THEN
+               CPASSERT(neig >= 0 .AND. neig <= SIZE(eigenvalues))
+               IF (neig > 0) nelpa = neig
+            END IF
+            CALL cp_cfm_diag_elpa(matrix, eigenvectors, eigenvalues(1:nelpa))
          ELSE
             CALL cp_cfm_heevd_base(matrix, eigenvectors, eigenvalues)
          END IF
@@ -432,22 +439,24 @@ CONTAINS
 !> \param eigenvalues ...
 !> \param work ...
 !> \param lowest_subset compute only the requested lowest eigenpairs with ScaLAPACK when available
+!> \param bmatrix_inv_u cached inverse upper Cholesky factor for the regular solver
 !> \par History
 !>      12.2024 Added DLA-Future support [Rocco Meli]
 ! **************************************************************************************************
-   SUBROUTINE cp_cfm_geeig(amatrix, bmatrix, eigenvectors, eigenvalues, work, lowest_subset)
+   SUBROUTINE cp_cfm_geeig(amatrix, bmatrix, eigenvectors, eigenvalues, work, lowest_subset, bmatrix_inv_u)
 
       TYPE(cp_cfm_type), INTENT(IN)                      :: amatrix, bmatrix, eigenvectors
       REAL(KIND=dp), DIMENSION(:)                        :: eigenvalues
       TYPE(cp_cfm_type), INTENT(IN)                      :: work
       LOGICAL, INTENT(IN), OPTIONAL                      :: lowest_subset
+      TYPE(cp_cfm_type), INTENT(IN), OPTIONAL            :: bmatrix_inv_u
 
       CHARACTER(len=*), PARAMETER                        :: routineN = 'cp_cfm_geeig'
 
       INTEGER                                            :: handle, nao, nmo
       LOGICAL                                            :: check_eigenvectors, use_lowest_subset
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: evals
-      TYPE(cp_cfm_type)                                  :: overlap_check, scratch_check
+      TYPE(cp_cfm_type)                                  :: factor, overlap_check, scratch_check
 
       CALL timeset(routineN, handle)
 
@@ -460,6 +469,10 @@ CONTAINS
 #if !defined(__parallel)
       use_lowest_subset = .FALSE.
 #endif
+      IF (PRESENT(bmatrix_inv_u)) THEN
+         CPASSERT(.NOT. use_lowest_subset .AND. .NOT. direct_generalized_diagonalization .AND. &
+                  .NOT. check_eigenvectors)
+      END IF
 
       IF (use_lowest_subset) THEN
 #if defined(__parallel)
@@ -531,17 +544,21 @@ CONTAINS
          END IF
 #endif
       ELSE
-         ! Cholesky decompose S=U(T)U
-         CALL cp_cfm_cholesky_decompose(bmatrix)
-         ! Invert to get U^(-1)
-         CALL cp_cfm_triangular_invert(bmatrix)
+         IF (PRESENT(bmatrix_inv_u)) THEN
+            factor = bmatrix_inv_u
+         ELSE
+            ! Cholesky decompose S=U(T)U and invert to get U^(-1)
+            CALL cp_cfm_cholesky_decompose(bmatrix)
+            CALL cp_cfm_triangular_invert(bmatrix)
+            factor = bmatrix
+         END IF
          ! Reduce to get U^(-T) * H * U^(-1)
-         CALL cp_cfm_triangular_multiply(bmatrix, amatrix, side="R")
-         CALL cp_cfm_triangular_multiply(bmatrix, amatrix, transa_tr="C")
+         CALL cp_cfm_triangular_multiply(factor, amatrix, side="R")
+         CALL cp_cfm_triangular_multiply(factor, amatrix, transa_tr="C")
          ! Diagonalize
-         CALL cp_cfm_heevd(matrix=amatrix, eigenvectors=work, eigenvalues=evals)
+         CALL cp_cfm_heevd(matrix=amatrix, eigenvectors=work, eigenvalues=evals, neig=nmo)
          ! Restore vectors C = U^(-1) * C*
-         CALL cp_cfm_triangular_multiply(bmatrix, work)
+         CALL cp_cfm_triangular_multiply(factor, work, n_cols=nmo)
       END IF
 
       CALL cp_cfm_to_cfm(work, eigenvectors, nmo)

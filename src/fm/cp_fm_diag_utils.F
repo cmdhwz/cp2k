@@ -729,7 +729,7 @@ CONTAINS
       INTEGER                                  :: handle
 #if defined(__parallel)
       COMPLEX(KIND=dp)                         :: fake_local_data(1, 1)
-      INTEGER                                  :: fake_descriptor(9), mepos_old, n
+      INTEGER                                  :: fake_descriptor(9), mepos_old, n, neig
       TYPE(mp_para_env_type), POINTER          :: para_env
 #endif
 
@@ -740,12 +740,13 @@ CONTAINS
       ! Check if matrix was redistributed
       IF (ASSOCIATED(work_redistribute%group_distribution)) THEN
          n = matrix%matrix_struct%nrow_global
+         neig = SIZE(eig)
          para_env => matrix%matrix_struct%para_env
          mepos_old = para_env%mepos
 
          IF (work_redistribute%group_distribution(mepos_old) == 0) THEN
-            ! redistribute results on CPUs that hold the redistributed matrix
-            CALL pzgemr2d(n, n, eigenvectors_new%local_data(1, 1), 1, 1, eigenvectors_new%matrix_struct%descriptor, &
+            ! ELPA only computes the first neig columns in a partial solve.
+            CALL pzgemr2d(n, neig, eigenvectors_new%local_data(1, 1), 1, 1, eigenvectors_new%matrix_struct%descriptor, &
                           eigenvectors%local_data(1, 1), 1, 1, eigenvectors%matrix_struct%descriptor, &
                           eigenvectors%matrix_struct%context)
             CALL cp_cfm_release(matrix_new)
@@ -755,7 +756,7 @@ CONTAINS
             ! but need fake 'new' data, and their descriptor must indicate this with -1
             ! see also scalapack comments on pzgemr2d
             fake_descriptor = -1
-            CALL pzgemr2d(n, n, fake_local_data(1, 1), 1, 1, fake_descriptor, &
+            CALL pzgemr2d(n, neig, fake_local_data(1, 1), 1, 1, fake_descriptor, &
                           eigenvectors%local_data(1, 1), 1, 1, eigenvectors%matrix_struct%descriptor, &
                           eigenvectors%matrix_struct%context)
          END IF

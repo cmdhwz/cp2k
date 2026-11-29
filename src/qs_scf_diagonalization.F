@@ -19,6 +19,7 @@ MODULE qs_scf_diagonalization
                                               cp_cfm_scale_and_add,&
                                               cp_cfm_scale_and_add_fm,&
                                               cp_cfm_transpose,&
+                                              cp_cfm_triangular_invert,&
                                               cp_cfm_triangular_multiply
    USE cp_cfm_cholesky,                 ONLY: cp_cfm_cholesky_decompose
    USE cp_cfm_diag,                     ONLY: cp_cfm_diag_workspace_type,&
@@ -725,7 +726,7 @@ CONTAINS
                  nb, nkp, nspin, omp_threads, nworkers
       INTEGER, DIMENSION(2)                              :: kp_range
       INTEGER, DIMENSION(:, :), POINTER                  :: kp_dist
-      LOGICAL :: adiis_cdiis, cache_smat, cdiis_step, do_diis, my_added_mos_auto_grow, &
+      LOGICAL :: adiis_cdiis, cache_factor, cache_smat, cdiis_step, do_diis, my_added_mos_auto_grow, &
                  reuse_smat, use_adiis, use_local_kpoints, use_real_wfn
       REAL(KIND=dp)                                      :: diis_weight
       REAL(KIND=dp), DIMENSION(:), POINTER               :: eigenvalues
@@ -832,7 +833,7 @@ CONTAINS
          CALL cp_fm_create(rsmat, matrix_struct)
       END IF
       ! Retain the unmodified S(k) for this SCF run, outside the driver-local
-      ! operator context. Solvers receive work copies because they overwrite S.
+      ! operator context, for DIIS, ADIIS and solvers that need the original overlap.
       cache_smat = update_p .AND. .NOT. use_real_wfn
       reuse_smat = .FALSE.
       IF (cache_smat) THEN
@@ -844,6 +845,16 @@ CONTAINS
             END DO
          END IF
          CPASSERT(SIZE(kpoints%scf_smat) == kplocal)
+      END IF
+
+      cache_factor = cache_smat .AND. .NOT. use_local_kpoints .AND. &
+                     scf_env%cholesky_method /= cholesky_off .AND. .NOT. diag_check_requested() .AND. &
+                     .NOT. direct_generalized_diagonalization
+      IF (cache_factor) THEN
+         IF (.NOT. ALLOCATED(kpoints%scf_smat_inv_u)) THEN
+            ALLOCATE (kpoints%scf_smat_inv_u(kplocal))
+         END IF
+         CPASSERT(SIZE(kpoints%scf_smat_inv_u) == kplocal)
       END IF
 
       ! Prepare H/S before starting any round. ADIIS can replace only the idle KS slot.
@@ -968,7 +979,8 @@ CONTAINS
                      END IF
                   END IF
                   IF (ikp > kplocal) CYCLE
-                  CALL cp_cfm_to_cfm(kpoints%scf_diis_buffer%smat(ikp), csmat)
+                  IF (use_real_wfn .OR. use_adiis .OR. .NOT. cache_factor) &
+                     CALL cp_cfm_to_cfm(kpoints%scf_diis_buffer%smat(ikp), csmat)
                   CALL kp_diis_candidate(kpoints, ikp, ispin, coeffs, diis_weight, cksmat, cwork)
                   IF (use_real_wfn) THEN
                      CALL cp_cfm_to_fm(cksmat, rksmat, fmlocal)
@@ -989,7 +1001,18 @@ CONTAINS
                      CALL cp_fm_geeig(rksmat, rsmat, mo_coeff, eigenvalues, fmlocal)
                   END IF
                ELSE
-                  CALL kp_solve_complex(kp%mos(ispin), workspace(1), scf_env, scf_control, use_adiis, .FALSE.)
+                  IF (cache_factor) THEN
+                     IF (.NOT. ASSOCIATED(kpoints%scf_smat_inv_u(ikp)%matrix_struct)) THEN
+                        CALL cp_cfm_create(kpoints%scf_smat_inv_u(ikp), matrix_struct)
+                        CALL cp_cfm_to_cfm(kpoints%scf_smat(ikp), kpoints%scf_smat_inv_u(ikp))
+                        CALL cp_cfm_cholesky_decompose(kpoints%scf_smat_inv_u(ikp))
+                        CALL cp_cfm_triangular_invert(kpoints%scf_smat_inv_u(ikp))
+                     END IF
+                     CALL kp_solve_complex(kp%mos(ispin), workspace(1), scf_env, scf_control, use_adiis, .FALSE., &
+                                           kpoints%scf_smat_inv_u(ikp))
+                  ELSE
+                     CALL kp_solve_complex(kp%mos(ispin), workspace(1), scf_env, scf_control, use_adiis, .FALSE.)
+                  END IF
                END IF
             END DO
          END DO
@@ -1066,7 +1089,7 @@ CONTAINS
          IF (cache_smat) THEN
             IF (.NOT. reuse_smat .AND. spin == 1) THEN
                CALL cp_cfm_to_cfm(csmat, kpoints%scf_smat(round))
-            ELSE
+            ELSE IF (do_diis .OR. use_adiis .OR. .NOT. cache_factor) THEN
                CALL cp_cfm_to_cfm(kpoints%scf_smat(round), csmat)
             END IF
          END IF
@@ -1219,13 +1242,15 @@ CONTAINS
 !> \param scf_control SCF control
 !> \param use_adiis apply the candidate shift
 !> \param local select the one-rank local solver; otherwise honor the configured backend
+!> \param bmatrix_inv_u optional cached inverse Cholesky factor of the overlap
 ! **************************************************************************************************
-   SUBROUTINE kp_solve_complex(mos, work, scf_env, scf_control, use_adiis, local)
+   SUBROUTINE kp_solve_complex(mos, work, scf_env, scf_control, use_adiis, local, bmatrix_inv_u)
       TYPE(mo_set_type), INTENT(INOUT)                   :: mos
       TYPE(kp_diag_workspace_type), INTENT(INOUT)        :: work
       TYPE(qs_scf_env_type), POINTER                     :: scf_env
       TYPE(scf_control_type), POINTER                    :: scf_control
       LOGICAL, INTENT(IN)                                :: use_adiis, local
+      TYPE(cp_cfm_type), OPTIONAL, INTENT(IN)             :: bmatrix_inv_u
 
       REAL(KIND=dp), POINTER                             :: eigenvalues(:)
 
@@ -1244,7 +1269,8 @@ CONTAINS
          IF (local) THEN
             CALL cp_cfm_geeig_local(work%cksmat, work%csmat, mos%cmo_coeff, eigenvalues, ws=work%solver)
          ELSE
-            CALL cp_cfm_geeig(work%cksmat, work%csmat, mos%cmo_coeff, eigenvalues, work%cwork)
+            CALL cp_cfm_geeig(work%cksmat, work%csmat, mos%cmo_coeff, eigenvalues, work%cwork, &
+                              bmatrix_inv_u=bmatrix_inv_u)
          END IF
       END IF
    END SUBROUTINE kp_solve_complex
