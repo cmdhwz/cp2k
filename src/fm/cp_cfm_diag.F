@@ -470,8 +470,9 @@ CONTAINS
       use_lowest_subset = .FALSE.
 #endif
       IF (PRESENT(bmatrix_inv_u)) THEN
-         CPASSERT(.NOT. use_lowest_subset .AND. .NOT. direct_generalized_diagonalization .AND. &
-                  .NOT. check_eigenvectors)
+         CPASSERT(.NOT. use_lowest_subset)
+         CPASSERT(.NOT. direct_generalized_diagonalization)
+         CPASSERT(.NOT. check_eigenvectors)
       END IF
 
       IF (use_lowest_subset) THEN
